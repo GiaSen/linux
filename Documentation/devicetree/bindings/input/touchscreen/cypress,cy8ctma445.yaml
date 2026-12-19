@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/touchscreen/cypress,cy8ctma445.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Cypress TrueTouch Gen4 (CY8CTMA445) touchscreen controller
+
+maintainers:
+  - Giammarco Senatore <giammasena@gmail.com>
+
+description:
+  Cypress TrueTouch Standard Product Gen4 (CY8CTMA445) I2C capacitive
+  touchscreen controller.
+
+allOf:
+  - $ref: touchscreen.yaml#
+
+properties:
+  compatible:
+    const: cypress,cy8ctma445
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  vdd-supply:
+    description: Analog power supply regulator (typically 3.0 V).
+
+  vddio-supply:
+    description: Digital I/O power supply regulator (typically 1.8 V).
+
+  reset-gpios:
+    description: Active-low hardware reset GPIO (XRES).
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - vdd-supply
+  - vddio-supply
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        touchscreen@24 {
+            compatible = "cypress,cy8ctma445";
+            reg = <0x24>;
+            interrupt-parent = <&tlmm>;
+            interrupts = <13 IRQ_TYPE_EDGE_FALLING>;
+            vdd-supply = <&reg_vdd_tsp_a>;
+            vddio-supply = <&reg_vdd_tsp_io>;
+        };
+    };
+...
