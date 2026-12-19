@@ -7,6 +7,10 @@
 /* CYTTSP4 instead of IST3038 */
 /delete-node/ &touchscreen;
 
+/* On AMOLED heatqlte, tlmm gpio98 enables the touchscreen 1.8V VDDIO rail */
+/delete-node/ &clk_pwm_backlight;
+/delete-node/ &backlight_en_default;
+
 /*
  * NOTE: The original firmware from Samsung can only boot ARM32 kernels.
  * Unfortunately, the firmware is signed and cannot be replaced easily.
@@ -23,12 +27,40 @@
 	model = "Samsung Galaxy Ace 4 (SM-G357FZ)";
 	compatible = "samsung,heatqlte", "qcom,msm8916";
 	chassis-type = "handset";
+
+	reg_vdd_tsp_io: regulator-vdd-tsp-io {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_tsp_io";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+
+		gpio = <&tlmm 98 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+
+		pinctrl-0 = <&tsp_vddo_default>;
+		pinctrl-names = "default";
+	};
 };
 
 &battery {
 	charge-term-current-microamp = <150000>;
 	constant-charge-current-max-microamp = <700000>;
 	constant-charge-voltage-max-microvolt = <4350000>;
+};
+
+&blsp_i2c5 {
+	touchscreen@24 {
+		compatible = "cypress,cy8ctma445";
+		reg = <0x24>;
+
+		interrupts-extended = <&tlmm 13 IRQ_TYPE_EDGE_FALLING>;
+
+		vdd-supply = <&reg_vdd_tsp_a>;
+		vddio-supply = <&reg_vdd_tsp_io>;
+
+		pinctrl-0 = <&tsp_int_default>;
+		pinctrl-names = "default";
+	};
 };
 
 &charger {
@@ -42,6 +74,15 @@
 
 &panel {
 	compatible = "samsung,s6288a0";
+};
+
+&tlmm {
+	tsp_vddo_default: tsp-vddo-default-state {
+		pins = "gpio98";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
 };
 
 &usb {
