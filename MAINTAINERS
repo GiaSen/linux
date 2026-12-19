@@ -6994,6 +6994,7 @@ M:	Giammarco Senatore <giammasena@gmail.com>
 L:	linux-input@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/input/touchscreen/cypress,cy8ctma445.yaml
+F:	drivers/input/touchscreen/cyttsp4.c
 
 CYPRESS STREETFIGHTER TOUCHKEYS DRIVER
 M:	Yassine Oudjana <y.oudjana@protonmail.com>

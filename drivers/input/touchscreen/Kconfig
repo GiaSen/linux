@@ -266,6 +266,18 @@ config TOUCHSCREEN_CYTTSP_SPI
 	  To compile this driver as a module, choose M here: the
 	  module will be called cyttsp_spi.
 
+config TOUCHSCREEN_CYTTSP4
+	tristate "Cypress TrueTouch Gen4 (CY8CTMA445) touchscreen"
+	depends on I2C
+	help
+	  Say Y here if you have a touchscreen using a Cypress TrueTouch
+	  Standard Product Gen4 (CY8CTMA445 / CYTTSP4) I2C controller.
+
+	  If unsure, say N.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called cyttsp4.
+
 config TOUCHSCREEN_CYTTSP5
 	tristate "Cypress TrueTouch Gen5 Touchscreen Driver"
 	depends on I2C
