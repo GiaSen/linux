@@ -8,7 +8,11 @@
 
 #include <linux/devm-helpers.h>
 #include <linux/extcon.h>
+#include <linux/iio/consumer.h>
+#include <linux/iio/types.h>
 #include <linux/interrupt.h>
+#include <linux/limits.h>
+#include <linux/math.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -17,7 +21,11 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/workqueue.h>
 #include <linux/mfd/rt5033-private.h>
+
+#define RT5033_TEMP_POLL_MS		30000
+#define RT5033_TEMP_HYSTERESIS_DC	20
 
 struct rt5033_charger_data {
 	unsigned int pre_uamp;
@@ -55,22 +63,51 @@ struct rt5033_charger {
 	struct extcon_dev		*edev;
 	struct notifier_block		extcon_nb;
 	struct work_struct		extcon_work;
+	struct iio_channel		*batt_therm;
+	struct delayed_work		temp_work;
 	struct mutex			lock;
 	int virqs[ARRAY_SIZE(rt5033_chg_irqs)];
 	int health;
+	int temp_health;
+	int temp_min_dc;
+	int temp_max_dc;
 	bool online;
 	bool otg;
 	bool mivr_enabled;
 	bool user_inhibit;
+	bool temp_inhibit;
 	u8 cv_regval;
 };
 
 static int rt5033_charger_update_chgenb_locked(struct rt5033_charger *charger)
 {
-	unsigned int val = charger->user_inhibit ? RT5033_CHG_STAT_CHGENB_MASK : 0;
+	unsigned int val = (charger->user_inhibit || charger->temp_inhibit) ?
+			   RT5033_CHG_STAT_CHGENB_MASK : 0;
 
 	return regmap_update_bits(charger->regmap, RT5033_REG_CHG_STAT,
 				  RT5033_CHG_STAT_CHGENB_MASK, val);
+}
+
+static bool rt5033_charger_has_temp_limits(const struct rt5033_charger *charger)
+{
+	return charger->batt_therm &&
+	       (charger->temp_min_dc != INT_MIN ||
+		charger->temp_max_dc != INT_MAX);
+}
+
+static int rt5033_charger_get_temp(struct rt5033_charger *charger, int *temp_dc)
+{
+	int temp_mc, ret;
+
+	if (!IS_ENABLED(CONFIG_IIO) || !charger->batt_therm)
+		return -ENODATA;
+
+	ret = iio_read_channel_processed(charger->batt_therm, &temp_mc);
+	if (ret < 0)
+		return ret;
+
+	*temp_dc = DIV_ROUND_CLOSEST(temp_mc, 100);
+	return 0;
 }
 
 static int rt5033_charger_set_aicr_locked(struct rt5033_charger *charger,
@@ -466,11 +503,19 @@ static int rt5033_charger_set_otg(struct rt5033_charger *charger)
 	if (charger->online)
 		charger->online = false;
 	charger->health = POWER_SUPPLY_HEALTH_GOOD;
+	if (charger->temp_inhibit) {
+		charger->temp_inhibit = false;
+		rt5033_charger_update_chgenb_locked(charger);
+	}
+	charger->temp_health = POWER_SUPPLY_HEALTH_GOOD;
 
 	charger->otg = true;
 
 out_unlock:
 	mutex_unlock(&charger->lock);
+
+	if (!ret && rt5033_charger_has_temp_limits(charger))
+		cancel_delayed_work_sync(&charger->temp_work);
 
 	return ret;
 }
@@ -527,6 +572,9 @@ static int rt5033_charger_set_charging(struct rt5033_charger *charger,
 	}
 
 	charger->online = true;
+
+	if (rt5033_charger_has_temp_limits(charger))
+		mod_delayed_work(system_wq, &charger->temp_work, 0);
 
 	mutex_unlock(&charger->lock);
 
@@ -603,9 +651,17 @@ static int rt5033_charger_set_disconnect(struct rt5033_charger *charger)
 	if (charger->online)
 		charger->online = false;
 	charger->health = POWER_SUPPLY_HEALTH_GOOD;
+	if (charger->temp_inhibit) {
+		charger->temp_inhibit = false;
+		rt5033_charger_update_chgenb_locked(charger);
+	}
+	charger->temp_health = POWER_SUPPLY_HEALTH_GOOD;
 
 out_unlock:
 	mutex_unlock(&charger->lock);
+
+	if (!ret && rt5033_charger_has_temp_limits(charger))
+		cancel_delayed_work_sync(&charger->temp_work);
 
 	return ret;
 }
@@ -618,6 +674,20 @@ static enum power_supply_property rt5033_charger_props[] = {
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+	POWER_SUPPLY_PROP_MODEL_NAME,
+	POWER_SUPPLY_PROP_MANUFACTURER,
+	POWER_SUPPLY_PROP_ONLINE,
+};
+
+static enum power_supply_property rt5033_charger_temp_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_MANUFACTURER,
 	POWER_SUPPLY_PROP_ONLINE,
@@ -636,7 +706,10 @@ static int rt5033_charger_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_HEALTH:
 		mutex_lock(&charger->lock);
-		val->intval = charger->health;
+		if (charger->health != POWER_SUPPLY_HEALTH_GOOD)
+			val->intval = charger->health;
+		else
+			val->intval = charger->temp_health;
 		mutex_unlock(&charger->lock);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
@@ -661,6 +734,8 @@ static int rt5033_charger_get_property(struct power_supply *psy,
 			      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
 		mutex_unlock(&charger->lock);
 		break;
+	case POWER_SUPPLY_PROP_TEMP:
+		return rt5033_charger_get_temp(charger, &val->intval);
 	case POWER_SUPPLY_PROP_MODEL_NAME:
 		val->strval = RT5033_CHARGER_MODEL;
 		break;
@@ -695,6 +770,8 @@ static int rt5033_charger_set_property(struct power_supply *psy,
 			val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
 		ret = rt5033_charger_update_chgenb_locked(charger);
 		mutex_unlock(&charger->lock);
+		if (!ret)
+			power_supply_changed(charger->psy);
 		return ret;
 	default:
 		return -EINVAL;
@@ -711,6 +788,7 @@ static int rt5033_charger_dt_init(struct rt5033_charger *charger)
 {
 	struct rt5033_charger_data *chg = &charger->chg;
 	struct power_supply_battery_info *info;
+	int temp_min, temp_max;
 	int ret;
 
 	ret = power_supply_get_battery_info(charger->psy, &info);
@@ -725,7 +803,106 @@ static int rt5033_charger_dt_init(struct rt5033_charger *charger)
 	chg->pre_uvolt = info->precharge_voltage_max_uv;
 	chg->const_uvolt = info->constant_charge_voltage_max_uv;
 
+	temp_min = info->temp_alert_min != INT_MIN ?
+		   info->temp_alert_min : info->temp_min;
+	temp_max = info->temp_alert_max != INT_MAX ?
+		   info->temp_alert_max : info->temp_max;
+
+	if (temp_min != INT_MIN && temp_max != INT_MAX && temp_min >= temp_max) {
+		dev_warn(charger->dev,
+			 "ignoring invalid battery temperature range [%d, %d] C\n",
+			 temp_min, temp_max);
+	} else {
+		if (temp_min != INT_MIN)
+			charger->temp_min_dc = temp_min * 10;
+		if (temp_max != INT_MAX)
+			charger->temp_max_dc = temp_max * 10;
+	}
+
 	return 0;
+}
+
+static void rt5033_charger_temp_work(struct work_struct *work)
+{
+	struct rt5033_charger *charger =
+		container_of(work, struct rt5033_charger, temp_work.work);
+	int temp_dc, hyst, ret;
+	bool changed = false;
+
+	ret = rt5033_charger_get_temp(charger, &temp_dc);
+	if (ret) {
+		dev_warn_ratelimited(charger->dev,
+				     "failed to read battery temperature: %d\n",
+				     ret);
+		mutex_lock(&charger->lock);
+		if (charger->online)
+			schedule_delayed_work(&charger->temp_work,
+					      msecs_to_jiffies(RT5033_TEMP_POLL_MS));
+		mutex_unlock(&charger->lock);
+		return;
+	}
+
+	mutex_lock(&charger->lock);
+	if (!charger->online) {
+		mutex_unlock(&charger->lock);
+		return;
+	}
+
+	hyst = RT5033_TEMP_HYSTERESIS_DC;
+	if (charger->temp_min_dc != INT_MIN &&
+	    charger->temp_max_dc != INT_MAX &&
+	    charger->temp_max_dc - charger->temp_min_dc <= 2 * hyst)
+		hyst = 0;
+
+	if (charger->temp_min_dc != INT_MIN && temp_dc < charger->temp_min_dc) {
+		if (!charger->temp_inhibit ||
+		    charger->temp_health != POWER_SUPPLY_HEALTH_COLD) {
+			dev_warn(charger->dev,
+				 "battery temperature %s%d.%d C below minimum, inhibiting charge\n",
+				 temp_dc < 0 ? "-" : "",
+				 abs(temp_dc) / 10, abs(temp_dc) % 10);
+			charger->temp_inhibit = true;
+			charger->temp_health = POWER_SUPPLY_HEALTH_COLD;
+			rt5033_charger_update_chgenb_locked(charger);
+			changed = true;
+		}
+	} else if (charger->temp_max_dc != INT_MAX &&
+		   temp_dc > charger->temp_max_dc) {
+		if (!charger->temp_inhibit ||
+		    charger->temp_health != POWER_SUPPLY_HEALTH_OVERHEAT) {
+			dev_warn(charger->dev,
+				 "battery temperature %s%d.%d C above maximum, inhibiting charge\n",
+				 temp_dc < 0 ? "-" : "",
+				 abs(temp_dc) / 10, abs(temp_dc) % 10);
+			charger->temp_inhibit = true;
+			charger->temp_health = POWER_SUPPLY_HEALTH_OVERHEAT;
+			rt5033_charger_update_chgenb_locked(charger);
+			changed = true;
+		}
+	} else if (charger->temp_inhibit) {
+		bool cold_ok = charger->temp_min_dc == INT_MIN ||
+			       temp_dc >= charger->temp_min_dc + hyst;
+		bool hot_ok = charger->temp_max_dc == INT_MAX ||
+			      temp_dc <= charger->temp_max_dc - hyst;
+
+		if (cold_ok && hot_ok) {
+			dev_info(charger->dev,
+				 "battery temperature %s%d.%d C back in safe range, resuming charge\n",
+				 temp_dc < 0 ? "-" : "",
+				 abs(temp_dc) / 10, abs(temp_dc) % 10);
+			charger->temp_inhibit = false;
+			charger->temp_health = POWER_SUPPLY_HEALTH_GOOD;
+			rt5033_charger_update_chgenb_locked(charger);
+			changed = true;
+		}
+	}
+
+	schedule_delayed_work(&charger->temp_work,
+			      msecs_to_jiffies(RT5033_TEMP_POLL_MS));
+	mutex_unlock(&charger->lock);
+
+	if (changed)
+		power_supply_changed(charger->psy);
 }
 
 static void rt5033_charger_extcon_work(struct work_struct *work)
@@ -828,6 +1005,18 @@ static const struct power_supply_desc rt5033_charger_desc = {
 	.property_is_writeable = rt5033_charger_property_is_writeable,
 };
 
+static const struct power_supply_desc rt5033_charger_temp_desc = {
+	.name = "rt5033-charger",
+	.type = POWER_SUPPLY_TYPE_USB,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+	.properties = rt5033_charger_temp_props,
+	.num_properties = ARRAY_SIZE(rt5033_charger_temp_props),
+	.get_property = rt5033_charger_get_property,
+	.set_property = rt5033_charger_set_property,
+	.property_is_writeable = rt5033_charger_property_is_writeable,
+};
+
 static irqreturn_t rt5033_charger_irq_handler(int irq, void *data)
 {
 	struct rt5033_charger *charger = data;
@@ -885,6 +1074,7 @@ static int rt5033_charger_request_irqs(struct platform_device *pdev,
 static int rt5033_charger_probe(struct platform_device *pdev)
 {
 	struct rt5033_charger *charger;
+	const struct power_supply_desc *desc;
 	struct power_supply_config psy_cfg = {};
 	struct device_node *np_conn, *np_edev;
 	int ret;
@@ -898,16 +1088,47 @@ static int rt5033_charger_probe(struct platform_device *pdev)
 	charger->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	mutex_init(&charger->lock);
 	charger->health = POWER_SUPPLY_HEALTH_GOOD;
+	charger->temp_health = POWER_SUPPLY_HEALTH_GOOD;
+	charger->temp_min_dc = INT_MIN;
+	charger->temp_max_dc = INT_MAX;
+
+	if (IS_ENABLED(CONFIG_IIO)) {
+		struct iio_channel *chan;
+		enum iio_chan_type type;
+
+		chan = devm_iio_channel_get(charger->dev, "batt-therm");
+		if (IS_ERR(chan)) {
+			ret = PTR_ERR(chan);
+			if (ret != -ENODEV)
+				return dev_err_probe(charger->dev, ret,
+						     "failed to get batt-therm IIO channel\n");
+		} else {
+			ret = iio_get_channel_type(chan, &type);
+			if (ret)
+				return dev_err_probe(charger->dev, ret,
+						     "failed to get batt-therm channel type\n");
+			if (type != IIO_TEMP)
+				return dev_err_probe(charger->dev, -EINVAL,
+						     "batt-therm channel is not a temperature channel\n");
+			charger->batt_therm = chan;
+		}
+	}
+
+	desc = charger->batt_therm ? &rt5033_charger_temp_desc : &rt5033_charger_desc;
 
 	psy_cfg.fwnode = dev_fwnode(&pdev->dev);
 	psy_cfg.drv_data = charger;
 
-	charger->psy = devm_power_supply_register(charger->dev,
-						  &rt5033_charger_desc,
-						  &psy_cfg);
+	charger->psy = devm_power_supply_register(charger->dev, desc, &psy_cfg);
 	if (IS_ERR(charger->psy))
 		return dev_err_probe(charger->dev, PTR_ERR(charger->psy),
 				     "Failed to register power supply\n");
+
+	ret = devm_delayed_work_autocancel(charger->dev, &charger->temp_work,
+					   rt5033_charger_temp_work);
+	if (ret)
+		return dev_err_probe(charger->dev, ret,
+				     "failed to initialize thermal monitor work\n");
 
 	ret = rt5033_charger_dt_init(charger);
 	if (ret)
