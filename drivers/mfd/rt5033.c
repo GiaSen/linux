@@ -13,26 +13,67 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/interrupt.h>
+#include <linux/ioport.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/rt5033.h>
 #include <linux/mfd/rt5033-private.h>
 
 static const struct regmap_irq rt5033_irqs[] = {
-	{ .mask = RT5033_PMIC_IRQ_BUCKOCP, },
-	{ .mask = RT5033_PMIC_IRQ_BUCKLV, },
-	{ .mask = RT5033_PMIC_IRQ_SAFELDOLV, },
-	{ .mask = RT5033_PMIC_IRQ_LDOLV, },
-	{ .mask = RT5033_PMIC_IRQ_OT, },
-	{ .mask = RT5033_PMIC_IRQ_VDDA_UV, },
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_ADPBAD, 0, RT5033_CHG_IRQ1_ADPBAD),
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_PPBATLV, 0, RT5033_CHG_IRQ1_PPBATLV),
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_TERMI, 0, RT5033_CHG_IRQ1_TERMI),
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_VINOVPI, 0, RT5033_CHG_IRQ1_VINOVPI),
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_TSDI, 0, RT5033_CHG_IRQ1_TSDI),
+
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_MIVRI, 1, RT5033_CHG_IRQ2_MIVRI),
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_TREGI, 1, RT5033_CHG_IRQ2_TREGI),
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_TMRFI, 1, RT5033_CHG_IRQ2_TMRFI),
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_RCHGI, 1, RT5033_CHG_IRQ2_RCHGI),
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_IEOC, 1, RT5033_CHG_IRQ2_IEOC),
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_BATOVI, 1, RT5033_CHG_IRQ2_BATOVI),
+	REGMAP_IRQ_REG(RT5033_IRQ_CHG_RVPI, 1, RT5033_CHG_IRQ2_RVPI),
+
+	REGMAP_IRQ_REG(RT5033_IRQ_BST_LOWVI, 2, RT5033_CHG_IRQ3_BSTLOWVI),
+	REGMAP_IRQ_REG(RT5033_IRQ_BST_OLI, 2, RT5033_CHG_IRQ3_BSTOLI),
+	REGMAP_IRQ_REG(RT5033_IRQ_BST_VMIDOVP, 2, RT5033_CHG_IRQ3_BSTVMIDOVP),
+
+	REGMAP_IRQ_REG(RT5033_IRQ_PMIC_BUCKOCP, 3, RT5033_PMIC_IRQ_BUCKOCP),
+	REGMAP_IRQ_REG(RT5033_IRQ_PMIC_BUCKLV, 3, RT5033_PMIC_IRQ_BUCKLV),
+	REGMAP_IRQ_REG(RT5033_IRQ_PMIC_SAFELDOLV, 3, RT5033_PMIC_IRQ_SAFELDOLV),
+	REGMAP_IRQ_REG(RT5033_IRQ_PMIC_LDOLV, 3, RT5033_PMIC_IRQ_LDOLV),
+	REGMAP_IRQ_REG(RT5033_IRQ_PMIC_OT, 3, RT5033_PMIC_IRQ_OT),
+	REGMAP_IRQ_REG(RT5033_IRQ_PMIC_VDDA_UV, 3, RT5033_PMIC_IRQ_VDDA_UV),
 };
+
+static unsigned int rt5033_get_irq_reg(struct regmap_irq_chip_data *data,
+				       unsigned int base, int index)
+{
+	if (index == 3)
+		return base == RT5033_REG_CHG_IRQ1 ?
+		       RT5033_REG_PMIC_IRQ_STAT : RT5033_REG_PMIC_IRQ_CTRL;
+
+	return base + index;
+}
 
 static const struct regmap_irq_chip rt5033_irq_chip = {
 	.name		= "rt5033",
-	.status_base	= RT5033_REG_PMIC_IRQ_STAT,
-	.unmask_base	= RT5033_REG_PMIC_IRQ_CTRL,
-	.num_regs	= 1,
+	.status_base	= RT5033_REG_CHG_IRQ1,
+	.mask_base	= RT5033_REG_CHG_IRQ1_CTRL,
+	.num_regs	= 4,
 	.irqs		= rt5033_irqs,
 	.num_irqs	= ARRAY_SIZE(rt5033_irqs),
+	.init_ack_masked = true,
+	.get_irq_reg	= rt5033_get_irq_reg,
+};
+
+static const struct resource rt5033_charger_resources[] = {
+	DEFINE_RES_IRQ_NAMED(RT5033_IRQ_CHG_TERMI, "chg-term"),
+	DEFINE_RES_IRQ_NAMED(RT5033_IRQ_CHG_VINOVPI, "vin-ovp"),
+	DEFINE_RES_IRQ_NAMED(RT5033_IRQ_CHG_TSDI, "thermal-shutdown"),
+	DEFINE_RES_IRQ_NAMED(RT5033_IRQ_CHG_TREGI, "thermal-reg"),
+	DEFINE_RES_IRQ_NAMED(RT5033_IRQ_CHG_TMRFI, "safety-timer"),
+	DEFINE_RES_IRQ_NAMED(RT5033_IRQ_CHG_IEOC, "ieoc"),
+	DEFINE_RES_IRQ_NAMED(RT5033_IRQ_CHG_BATOVI, "bat-ovp"),
 };
 
 static const struct mfd_cell rt5033_devs[] = {
@@ -40,6 +81,8 @@ static const struct mfd_cell rt5033_devs[] = {
 	{
 		.name = "rt5033-charger",
 		.of_compatible = "richtek,rt5033-charger",
+		.resources = rt5033_charger_resources,
+		.num_resources = ARRAY_SIZE(rt5033_charger_resources),
 	}, {
 		.name = "rt5033-led",
 		.of_compatible = "richtek,rt5033-led",
