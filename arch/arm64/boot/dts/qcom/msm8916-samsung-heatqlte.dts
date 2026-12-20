@@ -23,15 +23,66 @@
 	model = "Samsung Galaxy Ace 4 (SM-G357FZ)";
 	compatible = "samsung,heatqlte", "qcom,msm8916";
 	chassis-type = "handset";
+
+	batt_therm: thermal-sensor-battery {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&pm8916_vadc VADC_LR_MUX1_BAT_THERM>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = <(-20000) 1111
+					    (-15000) 1018
+					    (-10000) 903
+					    (-5000)  781
+					    0        649
+					    5000     594
+					    10000    521
+					    15000    453
+					    20000    383
+					    25000    377
+					    30000    290
+					    35000    249
+					    40000    214
+					    45000    185
+					    50000    159
+					    55000    139
+					    60000    119
+					    65000    104
+					    70000    92
+					    75000    79
+					    80000    71
+					    85000    63
+					    90000    49>;
+	};
+
+	thermal-zones {
+		battery-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&batt_therm>;
+
+			trips {
+				battery_hot: trip-hot {
+					temperature = <60000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+			};
+		};
+	};
 };
 
 &battery {
+	alert-celsius = <0 45>;
 	charge-term-current-microamp = <150000>;
 	constant-charge-current-max-microamp = <700000>;
 	constant-charge-voltage-max-microvolt = <4350000>;
+	operating-range-celsius = <(-5) 60>;
 };
 
 &charger {
+	io-channels = <&batt_therm>;
+	io-channel-names = "batt-therm";
 	richtek,usb-connector = <&usb_con_sm5504>;
 	status = "okay";
 };
@@ -42,6 +93,15 @@
 
 &panel {
 	compatible = "samsung,s6288a0";
+};
+
+&pm8916_vadc {
+	channel@30 {
+		reg = <VADC_LR_MUX1_BAT_THERM>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "batt_therm";
+	};
 };
 
 &usb {
