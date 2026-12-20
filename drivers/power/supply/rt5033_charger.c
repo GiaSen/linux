@@ -14,9 +14,9 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/mfd/rt5033-private.h>
-#include <linux/property.h>
 
 struct rt5033_charger_data {
 	unsigned int pre_uamp;
@@ -38,8 +38,24 @@ struct rt5033_charger {
 	bool online;
 	bool otg;
 	bool mivr_enabled;
+	bool user_inhibit;
 	u8 cv_regval;
 };
+
+static int rt5033_charger_update_chgenb_locked(struct rt5033_charger *charger)
+{
+	unsigned int val = charger->user_inhibit ? RT5033_CHG_STAT_CHGENB_MASK : 0;
+
+	return regmap_update_bits(charger->regmap, RT5033_REG_CHG_STAT,
+				  RT5033_CHG_STAT_CHGENB_MASK, val);
+}
+
+static int rt5033_charger_set_aicr_locked(struct rt5033_charger *charger,
+					  unsigned int aicr)
+{
+	return regmap_update_bits(charger->regmap, RT5033_REG_CHG_CTRL1,
+				  RT5033_CHGCTRL1_IAICR_MASK, aicr);
+}
 
 static int rt5033_get_charger_state(struct rt5033_charger *charger)
 {
@@ -112,6 +128,35 @@ static int rt5033_get_charger_current_limit(struct rt5033_charger *charger)
 		RT5033_CHARGER_FAST_CURRENT_STEP_NUM * state;
 
 	return data;
+}
+
+static int rt5033_get_charger_input_current_limit(struct rt5033_charger *charger)
+{
+	unsigned int reg_data;
+	int ret;
+
+	ret = regmap_read(charger->regmap, RT5033_REG_CHG_CTRL1, &reg_data);
+	if (ret)
+		return ret;
+
+	switch (reg_data & RT5033_CHGCTRL1_IAICR_MASK) {
+	case RT5033_AICR_100_MODE:
+		return 100000;
+	case RT5033_AICR_500_MODE:
+		return 500000;
+	case RT5033_AICR_700_MODE:
+		return 700000;
+	case RT5033_AICR_900_MODE:
+		return 900000;
+	case RT5033_AICR_1000_MODE:
+		return 1000000;
+	case RT5033_AICR_1500_MODE:
+		return 1500000;
+	case RT5033_AICR_2000_MODE:
+	case RT5033_AICR_DISABLE:
+	default:
+		return 2000000;
+	}
 }
 
 static int rt5033_get_charger_const_voltage(struct rt5033_charger *charger)
@@ -324,6 +369,25 @@ static int rt5033_charger_reg_init(struct rt5033_charger *charger)
 		return -EINVAL;
 	}
 
+	/* Enable 8-hour hardware fast-charge safety timer */
+	ret = regmap_update_bits(charger->regmap, RT5033_REG_CHG_CTRL3,
+				 RT5033_CHGCTRL3_TIMER_MASK |
+				 RT5033_CHGCTRL3_TIMER_EN_MASK,
+				 RT5033_FAST_CHARGE_TIMER8 |
+				 RT5033_INT_TIMER_ENABLE);
+	if (ret) {
+		dev_err(charger->dev, "Failed to enable safety timer.\n");
+		return -EINVAL;
+	}
+
+	/* Ensure charging is enabled in hardware (CHGENB = 0) */
+	ret = regmap_update_bits(charger->regmap, RT5033_REG_CHG_STAT,
+				 RT5033_CHG_STAT_CHGENB_MASK, 0);
+	if (ret) {
+		dev_err(charger->dev, "Failed to clear charge inhibit.\n");
+		return -EINVAL;
+	}
+
 	/*
 	 * Disable minimum input voltage regulation (MIVR), this improves
 	 * the charging performance.
@@ -415,7 +479,8 @@ static int rt5033_charger_unset_otg(struct rt5033_charger *charger)
 	return 0;
 }
 
-static int rt5033_charger_set_charging(struct rt5033_charger *charger)
+static int rt5033_charger_set_charging(struct rt5033_charger *charger,
+				       unsigned int aicr)
 {
 	int ret;
 
@@ -430,6 +495,13 @@ static int rt5033_charger_set_charging(struct rt5033_charger *charger)
 		}
 	}
 
+	ret = rt5033_charger_set_aicr_locked(charger, aicr);
+	if (ret) {
+		dev_err(charger->dev, "Failed to set input current limit.\n");
+		mutex_unlock(&charger->lock);
+		return -EINVAL;
+	}
+
 	charger->online = true;
 
 	mutex_unlock(&charger->lock);
@@ -437,7 +509,8 @@ static int rt5033_charger_set_charging(struct rt5033_charger *charger)
 	return 0;
 }
 
-static int rt5033_charger_set_mivr(struct rt5033_charger *charger)
+static int rt5033_charger_set_mivr(struct rt5033_charger *charger,
+				   unsigned int aicr)
 {
 	int ret;
 
@@ -463,9 +536,7 @@ static int rt5033_charger_set_mivr(struct rt5033_charger *charger)
 	mutex_unlock(&charger->lock);
 
 	/* Beyond this, do the same steps like setting charging */
-	rt5033_charger_set_charging(charger);
-
-	return 0;
+	return rt5033_charger_set_charging(charger, aicr);
 }
 
 static int rt5033_charger_set_disconnect(struct rt5033_charger *charger)
@@ -497,6 +568,14 @@ static int rt5033_charger_set_disconnect(struct rt5033_charger *charger)
 		}
 	}
 
+	/* Reset input current limit to USB 2.0 safe 500 mA default */
+	ret = rt5033_charger_set_aicr_locked(charger, RT5033_AICR_500_MODE);
+	if (ret) {
+		dev_err(charger->dev, "Failed to reset input current limit.\n");
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
 	if (charger->online)
 		charger->online = false;
 
@@ -510,7 +589,9 @@ static enum power_supply_property rt5033_charger_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_MANUFACTURER,
 	POWER_SUPPLY_PROP_ONLINE,
@@ -521,6 +602,7 @@ static int rt5033_charger_get_property(struct power_supply *psy,
 			union power_supply_propval *val)
 {
 	struct rt5033_charger *charger = power_supply_get_drvdata(psy);
+	int ret;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -532,8 +614,21 @@ static int rt5033_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		val->intval = rt5033_get_charger_current_limit(charger);
 		break;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		ret = rt5033_get_charger_input_current_limit(charger);
+		if (ret < 0)
+			return ret;
+		val->intval = ret;
+		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 		val->intval = rt5033_get_charger_const_voltage(charger);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		mutex_lock(&charger->lock);
+		val->intval = charger->user_inhibit ?
+			      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+			      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		mutex_unlock(&charger->lock);
 		break;
 	case POWER_SUPPLY_PROP_MODEL_NAME:
 		val->strval = RT5033_CHARGER_MODEL;
@@ -549,6 +644,36 @@ static int rt5033_charger_get_property(struct power_supply *psy,
 	}
 
 	return 0;
+}
+
+static int rt5033_charger_set_property(struct power_supply *psy,
+				       enum power_supply_property psp,
+				       const union power_supply_propval *val)
+{
+	struct rt5033_charger *charger = power_supply_get_drvdata(psy);
+	int ret;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+			return -EINVAL;
+
+		mutex_lock(&charger->lock);
+		charger->user_inhibit =
+			val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+		ret = rt5033_charger_update_chgenb_locked(charger);
+		mutex_unlock(&charger->lock);
+		return ret;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int rt5033_charger_property_is_writeable(struct power_supply *psy,
+						enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
 }
 
 static int rt5033_charger_dt_init(struct rt5033_charger *charger)
@@ -597,7 +722,8 @@ static void rt5033_charger_extcon_work(struct work_struct *work)
 
 	switch (connector) {
 	case EXTCON_CHG_USB_SDP:
-		ret = rt5033_charger_set_mivr(charger);
+	case EXTCON_CHG_USB_SLOW:
+		ret = rt5033_charger_set_mivr(charger, RT5033_AICR_500_MODE);
 		if (ret) {
 			dev_err(charger->dev, "failed to set USB mode\n");
 			break;
@@ -605,14 +731,21 @@ static void rt5033_charger_extcon_work(struct work_struct *work)
 		dev_info(charger->dev, "USB mode. connector type: %d\n",
 			 connector);
 		break;
-	case EXTCON_CHG_USB_DCP:
 	case EXTCON_CHG_USB_CDP:
+		ret = rt5033_charger_set_charging(charger, RT5033_AICR_1500_MODE);
+		if (ret) {
+			dev_err(charger->dev, "failed to set CDP charging\n");
+			break;
+		}
+		dev_info(charger->dev, "charging. connector type: %d\n",
+			 connector);
+		break;
+	case EXTCON_CHG_USB_DCP:
 	case EXTCON_CHG_USB_ACA:
 	case EXTCON_CHG_USB_FAST:
-	case EXTCON_CHG_USB_SLOW:
 	case EXTCON_CHG_WPT:
 	case EXTCON_CHG_USB_PD:
-		ret = rt5033_charger_set_charging(charger);
+		ret = rt5033_charger_set_charging(charger, RT5033_AICR_2000_MODE);
 		if (ret) {
 			dev_err(charger->dev, "failed to set charging\n");
 			break;
@@ -655,9 +788,13 @@ static int rt5033_charger_extcon_notifier(struct notifier_block *nb,
 static const struct power_supply_desc rt5033_charger_desc = {
 	.name = "rt5033-charger",
 	.type = POWER_SUPPLY_TYPE_USB,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 	.properties = rt5033_charger_props,
 	.num_properties = ARRAY_SIZE(rt5033_charger_props),
 	.get_property = rt5033_charger_get_property,
+	.set_property = rt5033_charger_set_property,
+	.property_is_writeable = rt5033_charger_property_is_writeable,
 };
 
 static int rt5033_charger_probe(struct platform_device *pdev)
@@ -722,6 +859,8 @@ static int rt5033_charger_probe(struct platform_device *pdev)
 		dev_err(charger->dev, "failed to register extcon notifier\n");
 		return ret;
 	}
+
+	schedule_work(&charger->extcon_work);
 out:
 	return 0;
 }
@@ -748,6 +887,6 @@ static struct platform_driver rt5033_charger_driver = {
 };
 module_platform_driver(rt5033_charger_driver);
 
-MODULE_DESCRIPTION("Richtek RT5033 charger driver");
+MODULE_DESCRIPTION("Richtek RT5033 battery charger driver");
 MODULE_AUTHOR("Beomho Seo <beomho.seo@samsung.com>");
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");
