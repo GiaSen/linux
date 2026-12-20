@@ -219,20 +219,66 @@ static int rt5033_get_charger_input_current_limit(struct rt5033_charger *charger
 	}
 }
 
+static u8 rt5033_charger_cv_to_reg(unsigned int uvolt)
+{
+	if (uvolt <= RT5033_CHARGER_CONST_VOLTAGE_LIMIT_MIN)
+		return 0x00;
+	if (uvolt >= RT5033_CHARGER_CONST_VOLTAGE_LIMIT_MAX)
+		return RT5033_CV_MAX_VOLTAGE;
+
+	return (uvolt - RT5033_CHARGER_CONST_VOLTAGE_LIMIT_MIN) /
+	       RT5033_CHARGER_CONST_VOLTAGE_STEP_NUM;
+}
+
 static int rt5033_get_charger_const_voltage(struct rt5033_charger *charger)
 {
 	struct regmap *regmap = charger->regmap;
 	unsigned int state, reg_data, data;
 
-	regmap_read(regmap, RT5033_REG_CHG_CTRL2, &reg_data);
-
-	state = (reg_data & RT5033_CHGCTRL2_CV_MASK)
-		 >> RT5033_CHGCTRL2_CV_SHIFT;
+	mutex_lock(&charger->lock);
+	if (charger->otg) {
+		state = charger->cv_regval;
+		mutex_unlock(&charger->lock);
+	} else {
+		mutex_unlock(&charger->lock);
+		regmap_read(regmap, RT5033_REG_CHG_CTRL2, &reg_data);
+		state = (reg_data & RT5033_CHGCTRL2_CV_MASK) >>
+			RT5033_CHGCTRL2_CV_SHIFT;
+	}
 
 	data = RT5033_CHARGER_CONST_VOLTAGE_LIMIT_MIN +
 		RT5033_CHARGER_CONST_VOLTAGE_STEP_NUM * state;
 
 	return data;
+}
+
+static int rt5033_charger_set_const_voltage(struct rt5033_charger *charger,
+					    int uvolt)
+{
+	u8 reg_data;
+	int ret;
+
+	if (uvolt < (int)RT5033_CHARGER_CONST_VOLTAGE_LIMIT_MIN ||
+	    uvolt > (int)charger->chg.const_uvolt)
+		return -EINVAL;
+
+	reg_data = rt5033_charger_cv_to_reg(uvolt);
+
+	mutex_lock(&charger->lock);
+	if (!charger->otg) {
+		ret = regmap_update_bits(charger->regmap, RT5033_REG_CHG_CTRL2,
+					 RT5033_CHGCTRL2_CV_MASK,
+					 reg_data << RT5033_CHGCTRL2_CV_SHIFT);
+		if (ret) {
+			mutex_unlock(&charger->lock);
+			return ret;
+		}
+	}
+	charger->cv_regval = reg_data;
+	mutex_unlock(&charger->lock);
+
+	power_supply_changed(charger->psy);
+	return 0;
 }
 
 static inline int rt5033_init_const_charge(struct rt5033_charger *charger)
@@ -250,16 +296,7 @@ static inline int rt5033_init_const_charge(struct rt5033_charger *charger)
 		return -EINVAL;
 	}
 
-	if (chg->const_uvolt == RT5033_CHARGER_CONST_VOLTAGE_LIMIT_MIN)
-		reg_data = 0x00;
-	else if (chg->const_uvolt == RT5033_CHARGER_CONST_VOLTAGE_LIMIT_MAX)
-		reg_data = RT5033_CV_MAX_VOLTAGE;
-	else {
-		val = chg->const_uvolt;
-		val -= RT5033_CHARGER_CONST_VOLTAGE_LIMIT_MIN;
-		val /= RT5033_CHARGER_CONST_VOLTAGE_STEP_NUM;
-		reg_data = val;
-	}
+	reg_data = rt5033_charger_cv_to_reg(chg->const_uvolt);
 
 	ret = regmap_update_bits(charger->regmap, RT5033_REG_CHG_CTRL2,
 			RT5033_CHGCTRL2_CV_MASK,
@@ -673,6 +710,7 @@ static enum power_supply_property rt5033_charger_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_MANUFACTURER,
@@ -686,6 +724,7 @@ static enum power_supply_property rt5033_charger_temp_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_MODEL_NAME,
@@ -727,6 +766,9 @@ static int rt5033_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 		val->intval = rt5033_get_charger_const_voltage(charger);
 		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
+		val->intval = charger->chg.const_uvolt;
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		mutex_lock(&charger->lock);
 		val->intval = charger->user_inhibit ?
@@ -760,6 +802,8 @@ static int rt5033_charger_set_property(struct power_supply *psy,
 	int ret;
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		return rt5033_charger_set_const_voltage(charger, val->intval);
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
 		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
@@ -781,7 +825,8 @@ static int rt5033_charger_set_property(struct power_supply *psy,
 static int rt5033_charger_property_is_writeable(struct power_supply *psy,
 						enum power_supply_property psp)
 {
-	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
+	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR ||
+	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE;
 }
 
 static int rt5033_charger_dt_init(struct rt5033_charger *charger)
