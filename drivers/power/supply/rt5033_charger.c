@@ -8,6 +8,7 @@
 
 #include <linux/devm-helpers.h>
 #include <linux/extcon.h>
+#include <linux/interrupt.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -26,6 +27,26 @@ struct rt5033_charger_data {
 	unsigned int fast_uamp;
 };
 
+struct rt5033_chg_irq_desc {
+	const char *name;
+	int health;
+	bool fault;
+};
+
+static const struct rt5033_chg_irq_desc rt5033_chg_irqs[] = {
+	{ .name = "vin-ovp", .health = POWER_SUPPLY_HEALTH_OVERVOLTAGE, .fault = true },
+	{ .name = "bat-ovp", .health = POWER_SUPPLY_HEALTH_OVERVOLTAGE, .fault = true },
+	{ .name = "thermal-shutdown", .health = POWER_SUPPLY_HEALTH_OVERHEAT, .fault = true },
+	{ .name = "thermal-reg", .health = POWER_SUPPLY_HEALTH_OVERHEAT, .fault = true },
+	{
+		.name = "safety-timer",
+		.health = POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE,
+		.fault = true,
+	},
+	{ .name = "chg-term", .health = POWER_SUPPLY_HEALTH_GOOD, .fault = false },
+	{ .name = "ieoc", .health = POWER_SUPPLY_HEALTH_GOOD, .fault = false },
+};
+
 struct rt5033_charger {
 	struct device			*dev;
 	struct regmap			*regmap;
@@ -35,6 +56,8 @@ struct rt5033_charger {
 	struct notifier_block		extcon_nb;
 	struct work_struct		extcon_work;
 	struct mutex			lock;
+	int virqs[ARRAY_SIZE(rt5033_chg_irqs)];
+	int health;
 	bool online;
 	bool otg;
 	bool mivr_enabled;
@@ -442,6 +465,7 @@ static int rt5033_charger_set_otg(struct rt5033_charger *charger)
 	/* In case someone switched from charging to OTG directly */
 	if (charger->online)
 		charger->online = false;
+	charger->health = POWER_SUPPLY_HEALTH_GOOD;
 
 	charger->otg = true;
 
@@ -578,6 +602,7 @@ static int rt5033_charger_set_disconnect(struct rt5033_charger *charger)
 
 	if (charger->online)
 		charger->online = false;
+	charger->health = POWER_SUPPLY_HEALTH_GOOD;
 
 out_unlock:
 	mutex_unlock(&charger->lock);
@@ -587,6 +612,7 @@ out_unlock:
 
 static enum power_supply_property rt5033_charger_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
@@ -607,6 +633,11 @@ static int rt5033_charger_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		val->intval = rt5033_get_charger_state(charger);
+		break;
+	case POWER_SUPPLY_PROP_HEALTH:
+		mutex_lock(&charger->lock);
+		val->intval = charger->health;
+		mutex_unlock(&charger->lock);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		val->intval = rt5033_get_charger_type(charger);
@@ -797,6 +828,60 @@ static const struct power_supply_desc rt5033_charger_desc = {
 	.property_is_writeable = rt5033_charger_property_is_writeable,
 };
 
+static irqreturn_t rt5033_charger_irq_handler(int irq, void *data)
+{
+	struct rt5033_charger *charger = data;
+	const struct rt5033_chg_irq_desc *desc = NULL;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rt5033_chg_irqs); i++) {
+		if (charger->virqs[i] == irq) {
+			desc = &rt5033_chg_irqs[i];
+			break;
+		}
+	}
+
+	if (!desc)
+		return IRQ_NONE;
+
+	if (desc->fault) {
+		dev_warn(charger->dev, "charger fault event: %s\n", desc->name);
+		mutex_lock(&charger->lock);
+		charger->health = desc->health;
+		mutex_unlock(&charger->lock);
+	} else {
+		dev_dbg(charger->dev, "charger status event: %s\n", desc->name);
+	}
+
+	power_supply_changed(charger->psy);
+	return IRQ_HANDLED;
+}
+
+static int rt5033_charger_request_irqs(struct platform_device *pdev,
+				       struct rt5033_charger *charger)
+{
+	unsigned int i;
+	int irq, ret;
+
+	for (i = 0; i < ARRAY_SIZE(rt5033_chg_irqs); i++) {
+		const char *name = rt5033_chg_irqs[i].name;
+
+		irq = platform_get_irq_byname_optional(pdev, name);
+		if (irq < 0)
+			continue;
+
+		charger->virqs[i] = irq;
+		ret = devm_request_threaded_irq(charger->dev, irq, NULL,
+						rt5033_charger_irq_handler,
+						IRQF_ONESHOT, name, charger);
+		if (ret)
+			return dev_err_probe(charger->dev, ret,
+					     "failed to request irq %s\n", name);
+	}
+
+	return 0;
+}
+
 static int rt5033_charger_probe(struct platform_device *pdev)
 {
 	struct rt5033_charger *charger;
@@ -812,6 +897,7 @@ static int rt5033_charger_probe(struct platform_device *pdev)
 	charger->dev = &pdev->dev;
 	charger->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	mutex_init(&charger->lock);
+	charger->health = POWER_SUPPLY_HEALTH_GOOD;
 
 	psy_cfg.fwnode = dev_fwnode(&pdev->dev);
 	psy_cfg.drv_data = charger;
@@ -828,6 +914,10 @@ static int rt5033_charger_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = rt5033_charger_reg_init(charger);
+	if (ret)
+		return ret;
+
+	ret = rt5033_charger_request_irqs(pdev, charger);
 	if (ret)
 		return ret;
 
