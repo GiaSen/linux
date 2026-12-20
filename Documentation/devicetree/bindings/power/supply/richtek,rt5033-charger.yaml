@@ -50,6 +50,14 @@ properties:
       Phandle to a USB connector according to usb-connector.yaml. The connector
       should be a child of the extcon device.
 
+  io-channels:
+    maxItems: 1
+    description:
+      Optional IIO ADC channel measuring the battery temperature thermistor.
+
+  io-channel-names:
+    const: batt-therm
+
 required:
   - monitored-battery
 
